@@ -1,7 +1,11 @@
-import { tokenizer, parseExpressionAt, type Node as AcornNode, type AnyNode } from "acorn";
+import {
+  tokenizer, parseExpressionAt, type Node as AcornNode, type AnyNode,
+  type Function as AcornFunction, type AwaitExpression, type ClassExpression, type Identifier,
+} from "acorn";
 import * as walk from "acorn-walk";
 import { isGloballyAllowed } from "@vue/shared";
 import { DecaCompileError } from "../errors.ts";
+import { freeReferences } from "../scope.ts";
 
 // Rewrite a template expression so its free identifiers resolve against the
 // component's runtime context object (`_ctx`).
@@ -20,27 +24,47 @@ import { DecaCompileError } from "../errors.ts";
 // trailing content (`count; evil()`) throws, closing off statement injection.
 
 export interface PropAlias { key: string; fromProps: boolean }
-type Aliases = ReadonlyMap<string, PropAlias>;
+export interface RenderScope {
+  context: string;
+  aliases: ReadonlyMap<string, PropAlias>;
+  contextNames: ReadonlySet<string>;
+}
 
 interface Reference {
-  start: number;
-  access: string;
-  end: number;
+  readonly start: number;
+  readonly name: string;
+  readonly end: number;
+  readonly locals: ReadonlySet<string>;
 }
 
 interface PrefixState {
-  locals: Set<string>;
-  aliases?: Aliases;
-  refs: Array<Reference>;
-  contextNames?: ReadonlySet<string>;
+  locals: ReadonlySet<string>;
+  classFree?: ReadonlySet<number>;
+  refs: Reference[];
+  bindings?: Set<string>;
+  async?: boolean;
 }
+
+export interface Expression {
+  readonly source: string;
+  readonly refs: readonly Reference[];
+  readonly type: AnyNode["type"];
+  readonly baseName?: string;
+  readonly handlerKind: ReturnType<typeof handlerKind>;
+}
+
+const expressionOptions = {
+  ecmaVersion: "latest", sourceType: "module", allowHashBang: false, preserveParens: true,
+} as const;
 
 // Parse `source` as a single expression and assert nothing trails it.
 function parseExpression(source: string): AcornNode {
   let node: AcornNode;
   try {
-    node = parseExpressionAt(source, 0, { ecmaVersion: "latest", preserveParens: true });
-    if (tokenizer(source.slice(node.end), { ecmaVersion: "latest" }).getToken().type.label !== "eof") throw new DecaCompileError("Unexpected trailing content.");
+    node = parseExpressionAt(source, 0, source.includes("class") ? { ...expressionOptions, ranges: true } : expressionOptions);
+    if (node.end < source.length &&
+        tokenizer(source.slice(node.end), expressionOptions).getToken().type.label !== "eof")
+      throw new DecaCompileError("Unexpected trailing content.");
   } catch (error) {
     throw new DecaCompileError(
       `Could not parse template expression ${JSON.stringify(source)}: ${(error as Error).message}`,
@@ -50,20 +74,10 @@ function parseExpression(source: string): AcornNode {
   return node;
 }
 
-// Record a free identifier for prefixing, unless it is a function-local binding
-// or an allowed global.
 function recordIdentifier(node: AcornNode, state: PrefixState): void {
-  const name = (node as unknown as { name: string }).name;
-  if (state.locals.has(name)) return;
-  if (isGloballyAllowed(name) && !state.aliases?.has(name) && !state.contextNames?.has(name)) return;
-  const alias = state.aliases?.get(name);
-  const key = alias?.key ?? name;
-  const member = key === name || /^[A-Za-z_$][\w$]*$/.test(key) ? "." + key : "[" + JSON.stringify(key) + "]";
-  // Render factories and inline handlers are arrows, so their arguments object
-  // still belongs to render if a template parameter shadows its props parameter.
-  const receiver = alias && (alias.fromProps || state.locals.has("_ctx"))
-    ? (state.locals.has("$props") ? "arguments[5]" : "$props") : "_ctx";
-  state.refs.push({ start: node.start, end: node.end, access: receiver + member });
+  const { name, start, end } = node as Identifier;
+  if (state.classFree && !state.classFree.has(start)) return;
+  if (!state.locals.has(name)) state.refs.push({ name, start, end, locals: state.locals });
 }
 
 // A function scope: its params bind new locals that shadow outer identifiers for
@@ -77,13 +91,11 @@ function recordIdentifier(node: AcornNode, state: PrefixState): void {
 // runtime), we reject statement bodies: multi-statement logic belongs in a
 // `<script setup>` method, referenced by name.
 function walkFunction(
-  node: AcornNode,
+  fn: AcornFunction,
   state: PrefixState,
   callback: walk.WalkerCallback<PrefixState>,
 ): void {
-  const fn = node as unknown as { params: Array<AcornNode>; body: AcornNode };
-
-  if ((fn.body as { type: string }).type === "BlockStatement") {
+  if (fn.body.type === "BlockStatement") {
     throw new DecaCompileError(
       "Statement-body functions are not supported in template expressions " +
         "(write `() => expr`, or move the logic to a method in <script setup>).",
@@ -93,24 +105,21 @@ function walkFunction(
   const locals = new Set(state.locals);
 
   for (const param of fn.params) {
-    const p = param as unknown as { type: string; left?: AcornNode; name?: string };
-    if (p.type === "Identifier") {
-      locals.add(p.name!);
-    } else if (p.type === "AssignmentPattern" && (p.left as { type: string }).type === "Identifier") {
-      locals.add((p.left as unknown as { name: string }).name);
-    } else {
+    const binding = param.type === "AssignmentPattern" ? param.left : param;
+    if (binding.type !== "Identifier") {
       throw new DecaCompileError(
         "Destructuring or rest parameters in template expressions are not supported yet.",
       );
     }
+    locals.add(binding.name);
+    state.bindings?.add(binding.name);
   }
 
-  const inner: PrefixState = { ...state, locals };
+  const inner: PrefixState = { ...state, locals, async: fn.async };
   for (const param of fn.params) {
-    const p = param as unknown as { type: string; right?: AcornNode };
-    if (p.type === "AssignmentPattern") callback(p.right as AnyNode, inner);
+    if (param.type === "AssignmentPattern") callback(param.right, inner);
   }
-  callback(fn.body as AnyNode, inner);
+  callback(fn.body, inner);
 }
 
 // An object-literal property: recurse the value (a reference) but not a static
@@ -161,44 +170,82 @@ function walkAssignment(
 
 const VISITORS = {
   Identifier: recordIdentifier,
+  ClassExpression(node: ClassExpression, state: PrefixState, callback: walk.WalkerCallback<PrefixState>) {
+    // Static blocks allow full statement scopes, including hoisted declarations.
+    const classFree = state.classFree ?? new Set(freeReferences(node).map(ref => ref.identifier.range![0]));
+    walk.base.ClassExpression!(node, { ...state, classFree }, callback);
+  },
+  VariablePattern(node: Identifier, state: PrefixState) { state.bindings?.add(node.name); },
+  AwaitExpression(node: AwaitExpression, state: PrefixState, callback: walk.WalkerCallback<PrefixState>) {
+    if (!state.async) throw new DecaCompileError("Template await requires an async function.");
+    callback(node.argument, state);
+  },
   ArrowFunctionExpression: walkFunction,
   FunctionExpression: walkFunction,
+  FunctionDeclaration(
+    node: Parameters<NonNullable<typeof walk.base.FunctionDeclaration>>[0],
+    state: PrefixState,
+    callback: walk.WalkerCallback<PrefixState>,
+  ) {
+    walk.base.FunctionDeclaration!(node, { ...state, async: node.async }, callback);
+  },
   Property: walkProperty,
   AssignmentExpression: walkAssignment,
 } as unknown as walk.RecursiveVisitors<PrefixState>;
 
-// Prefix free identifiers in `source` with `_ctx.`, treating `initialLocals` as
-// already-bound names (used to seed `$event` for wrapped inline handlers).
-function prefix(source: string, initialLocals: Set<string>, ast = parseExpression(source), aliases?: Aliases, contextNames?: ReadonlySet<string>): string {
-  const refs: Array<Reference> = [];
-  walk.recursive<PrefixState>(ast, { locals: initialLocals, refs, aliases, contextNames }, VISITORS);
-
-  // Splice right-to-left so earlier offsets stay valid.
-  refs.sort((a, b) => b.start - a.start);
-  let out = source.slice(0, ast.end);
-  for (const ref of refs) {
-    out = out.slice(0, ref.start) + ref.access + out.slice(ref.end);
-  }
-  return out;
+// Setup imports may shadow even allowed globals. Only codegen knows which
+// names actually resolve to globals, and how to address prop aliases.
+export function collectFreeIdentifiers(expression: string, bindings?: Set<string>): Expression {
+  const source = expression.trim();
+  if (!source) throw new DecaCompileError("Empty template expression.");
+  const ast = parseExpression(source);
+  const refs: Reference[] = [];
+  walk.recursive<PrefixState>(ast, { locals: new Set(), refs, bindings }, VISITORS);
+  // acorn-walk visits a do-while test before its body. Splices need source order.
+  refs.sort((a, b) => a.start - b.start);
+  const node = ungroup(ast);
+  let base = node;
+  while (base.type === "MemberExpression") base = ungroup(base.object);
+  return {
+    source: source.slice(0, ast.end), refs, type: node.type,
+    baseName: base.type === "Identifier" ? base.name : undefined,
+    handlerKind: handlerKind(node),
+  };
 }
 
-// Rewrite an interpolation / v-if condition expression: prefix free identifiers
-// against `_ctx`. `locals` seeds names that are already bound in the emitted
-// scope and so must stay bare — used by v-for's `:key` callback, whose
-// `(item, key, index)` params are real function locals (raw row values), not
-// `_ctx` members. (Row *bodies* need no seeding: they run with a layered row
-// `_ctx` proxy, so `item` is correctly emitted as `_ctx.item`.)
+export function bindingAccess(
+  name: string,
+  scope?: RenderScope,
+  inner?: ReadonlySet<string>,
+  outer?: ReadonlySet<string>,
+) {
+  const alias = scope?.aliases.get(name);
+  const key = alias?.key ?? name;
+  const member = /^[A-Za-z_$][\w$]*$/.test(key) ? "." + key : "[" + JSON.stringify(key) + "]";
+  // Render factories and inline handlers are arrows, so their arguments
+  // object still belongs to render when a parameter shadows its props.
+  const receiver = alias?.fromProps
+    ? (inner?.has("$props") || outer?.has("$props") ? "arguments[5]" : "$props") : scope?.context ?? "_ctx";
+  return receiver + member;
+}
+
 export function rewriteExpression(
-  expression: string,
-  locals: Set<string> = new Set(),
-  aliases?: Aliases,
-  contextNames?: ReadonlySet<string>,
+  expression: string | Expression,
+  locals?: ReadonlySet<string>,
+  scope?: RenderScope,
 ): string {
-  const trimmed = expression.trim();
-  if (trimmed === "") {
-    throw new DecaCompileError("Empty template expression.");
+  const { source, refs } = typeof expression === "string" ? collectFreeIdentifiers(expression) : expression;
+  let out = "";
+  let offset = 0;
+  for (const ref of refs) {
+    const { name } = ref;
+    if (locals?.has(name)) continue;
+    if (isGloballyAllowed(name) && !scope?.aliases.has(name) && !scope?.contextNames.has(name)) continue;
+    const access = bindingAccess(name, scope, ref.locals, locals);
+    out += source.slice(offset, ref.start) + access;
+    offset = ref.end;
   }
-  return prefix(trimmed, new Set(locals), undefined, aliases, contextNames);
+  return out + source.slice(offset);
 }
 
 // A v-for value alias, parsed from the `LHS` of `LHS in source`. Either a plain
@@ -296,31 +343,26 @@ export function parseForIdentifier(alias: string): string {
   return binding.name;
 }
 
-function ungroup(node: AcornNode): AcornNode {
-  while (node.type === "ParenthesizedExpression") node = (node as AnyNode & { expression: AcornNode }).expression;
+function ungroup(expression: AcornNode): AnyNode {
+  let node = expression as AnyNode;
+  while (node.type === "ParenthesizedExpression") node = node.expression;
   return node;
 }
-export function parseHandler(expression: string) {
-  const trimmed = expression.trim();
-  if (trimmed === "") {
-    throw new DecaCompileError("Empty event handler.");
-  }
 
-  const ast = parseExpression(trimmed);
-  const node = ungroup(ast) as AnyNode;
-  if (node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression")
-    return { trimmed, ast, kind: "function" as const };
-  if (node.type === "Identifier")
-    return { trimmed, ast, kind: "identifier" as const };
+function handlerKind(node: AnyNode) {
+  if (node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression") return "function";
+  if (node.type === "Identifier") return "identifier";
   if (node.type === "MemberExpression" || (node.type === "ChainExpression" && node.expression.type === "MemberExpression"))
-    return { trimmed, ast, kind: "member" as const };
-  return { trimmed, ast, kind: "inline" as const };
+    return "member";
+  return "inline";
 }
 
-export function rewriteHandler(expression: string, aliases?: Aliases, contextNames?: ReadonlySet<string>): string {
-  const { trimmed, ast, kind } = parseHandler(expression);
-  const locals = new Set(kind === "inline" ? ["$event"] : []);
-  const body = prefix(trimmed, locals, ast, aliases, contextNames);
+export function rewriteHandler(expression: string | Expression, scope?: RenderScope): string {
+  if (typeof expression === "string" && !expression.trim()) throw new DecaCompileError("Empty event handler.");
+  const parsed = typeof expression === "string" ? collectFreeIdentifiers(expression) : expression;
+  const kind = parsed.handlerKind;
+  const locals = kind === "inline" ? new Set(["$event"]) : undefined;
+  const body = rewriteExpression(parsed, locals, scope);
   switch (kind) {
     case "function": return body;
     case "identifier": return `$event => { const handler = ${body}; handler?.($event); }`;
@@ -337,18 +379,9 @@ export function rewriteHandler(expression: string, aliases?: Aliases, contextNam
 // statement-body / destructuring rejections elsewhere in this file). The result
 // is prefixed against `_ctx` like any other expression, so `text` becomes
 // `_ctx.text` and routes through createContext's set-trap to the signal.
-export function rewriteModelTarget(expression: string, aliases?: Aliases, contextNames?: ReadonlySet<string>): string {
-  const trimmed = expression.trim();
-  if (trimmed === "") {
-    throw new DecaCompileError("Empty v-model expression.");
-  }
-
-  const ast = parseExpression(trimmed);
-  const type = ungroup(ast).type;
-  let base = ungroup(ast);
-  while (base.type === "MemberExpression") base = ungroup((base as unknown as { object: AcornNode }).object);
-  const name = base.type === "Identifier" ? (base as AnyNode & { name: string }).name : undefined;
-  const global = name && isGloballyAllowed(name) && !contextNames?.has(name) && !aliases?.has(name);
+export function rewriteModelTarget(expression: Expression, scope?: RenderScope): string {
+  const { type, baseName: name, source: trimmed } = expression;
+  const global = name && isGloballyAllowed(name) && !scope?.contextNames.has(name) && !scope?.aliases.has(name);
   if (global || (type !== "Identifier" && type !== "MemberExpression")) {
     throw new DecaCompileError(
       `v-model target ${JSON.stringify(trimmed)} must be an assignable ` +
@@ -356,5 +389,5 @@ export function rewriteModelTarget(expression: string, aliases?: Aliases, contex
     );
   }
 
-  return prefix(trimmed, new Set(), ast, aliases, contextNames);
+  return rewriteExpression(expression, undefined, scope);
 }
