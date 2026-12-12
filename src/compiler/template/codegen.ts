@@ -1,35 +1,40 @@
 import { camelizeProp } from "../../prop-name.ts";
 import { DecaCompileError } from "../errors.ts";
 import { creators, events, setter, literal } from "../tables.ts";
-import { rewriteExpression, rewriteHandler, rewriteModelTarget, type PropAlias, forValueLocals } from "./expression.ts";
+import { bindingAccess, rewriteExpression, rewriteHandler, rewriteModelTarget, type RenderScope, forValueLocals } from "./expression.ts";
 import type { IRNode, IRElement, IRFor, IRIf, IRModel, IRComponent } from "./ir.ts";
+import type { transform } from "./transform.ts";
 
-interface Ctx {
-  contextNames: ReadonlySet<string>;
-  aliases: ReadonlyMap<string, PropAlias>;
+type Template = ReturnType<typeof transform>;
+interface Ctx extends RenderScope {
+  expressions: Template["expressions"];
   lines: string[];
   counter: number;
   use(name: string): string;
 }
 export function generate(
-  nodes: IRNode[],
+  { nodes, expressions, context }: Template,
   styles: string[] = [],
   use = (s: string) => s,
   render = "render",
   bindings: Record<string, unknown> = {},
   aliases: Record<string, string> = {},
 ) {
-  const ctx: Ctx = { contextNames: new Set(Object.keys(bindings).filter(name => name !== "__propsAliases")), lines: [], counter: 0, use, aliases: new Map(Object.entries(aliases).map(([name, key]) => [name, { key, fromProps: bindings[key] !== "props" }])) };
+  const ctx: Ctx = {
+    expressions, context, lines: [], counter: 0, use,
+    contextNames: new Set(Object.keys(bindings).filter(name => name !== "__propsAliases")),
+    aliases: new Map(Object.entries(aliases).map(([name, key]) => [name, { key, fromProps: bindings[key] !== "props" }])),
+  };
   const ids = render + "_styles";
   const declarations = styles.length ? `const ${ids} = [${styles.map(() => "{}").join(", ")}];\n` : "";
   styles.forEach((css, i) =>
     ctx.lines.push(`${use("mountStyle")}(gui, ${JSON.stringify(css)}, ${ids}[${i}]);`),
   );
   const body = children(nodes, ctx);
-  return declarations + `export function ${render}(_ctx, gui, parent, before, $slots${ctx.aliases.size ? ", $props" : ""}) {\n${body}\n}`;
+  return declarations + `export function ${render}(${context}, gui, parent, before, $slots${ctx.aliases.size ? ", $props" : ""}) {\n${body}\n}`;
 }
 function value(expression: string, ctx: Ctx, locals?: Set<string>) {
-  return "(" + rewriteExpression(expression, locals, ctx.aliases, ctx.contextNames) + ")";
+  return "(" + rewriteExpression(ctx.expressions.get(expression)!, locals, ctx) + ")";
 }
 function children(nodes: IRNode[], ctx: Ctx) {
   ctx.lines.push("const roots = [];");
@@ -39,7 +44,7 @@ function children(nodes: IRNode[], ctx: Ctx) {
 }
 function factory(nodes: IRNode[], outer: Ctx, row = false) {
   const ctx = { ...outer, lines: [] as string[] };
-  return `(${row ? "_ctx, " : ""}parent, before) => {\n${children(nodes, ctx)}\n}`;
+  return `(${row ? ctx.context + ", " : ""}parent, before) => {\n${children(nodes, ctx)}\n}`;
 }
 function emit(node: IRNode, ctx: Ctx, parent: string, before?: string): void {
   try {
@@ -68,9 +73,12 @@ function emitNode(node: IRNode, ctx: Ctx, parent: string, before?: string): void
     const pascal = camel[0].toUpperCase() + camel.slice(1);
     const binding = [node.tag, camel, pascal].find((key) => ctx.contextNames.has(key));
     if (!binding && /^[a-z]/.test(node.tag)) throw new DecaCompileError(`Unknown tag <${node.tag}>.`);
+    const component = !binding && node.tag.includes(".")
+      ? rewriteExpression(ctx.expressions.get(node.tag)!, undefined, ctx)
+      : bindingAccess(binding ?? camel, ctx);
     const slots = node.slot ? `, { default: ${factory(node.slot, ctx)} }` : "";
     return mount(
-      `${ctx.use("createComponent")}(${rewriteExpression(binding ?? node.tag, undefined, ctx.aliases, ctx.contextNames)}, ${genProps(node.props, ctx)}, gui, ${slots ? anchored : pos}${slots})`,
+      `${ctx.use("createComponent")}(${component}, ${genProps(node.props, ctx)}, gui, ${slots ? anchored : pos}${slots})`,
     );
   }
   if (node.kind === "slot")
@@ -98,7 +106,7 @@ function emitNode(node: IRNode, ctx: Ctx, parent: string, before?: string): void
     if (!events.has(event.name)) throw new DecaCompileError(`Unknown event "@${event.name}".`);
     const opts = Object.keys(event.options).length ? ", " + JSON.stringify(event.options) : "";
     ctx.lines.push(
-      `${ctx.use("on")}(${name}, ${JSON.stringify(event.name)}, ${rewriteHandler(event.handler, ctx.aliases, ctx.contextNames)}${opts});`,
+      `${ctx.use("on")}(${name}, ${JSON.stringify(event.name)}, ${rewriteHandler(ctx.expressions.get(event.handler)!, ctx)}${opts});`,
     );
   }
   genClass(node.attrs, name, ctx);
@@ -172,7 +180,7 @@ function genClass(attrs: IRElement["attrs"], target: string, ctx: Ctx): void {
 }
 
 function genModel(model: IRModel, target: string, ctx: Ctx): void {
-  const lvalue = rewriteModelTarget(model.expression, ctx.aliases, ctx.contextNames);
+  const lvalue = rewriteModelTarget(ctx.expressions.get(model.expression)!, ctx);
 
   if (model.kind === "checkbox") {
     ctx.lines.push(`${ctx.use("renderEffect")}(() => ${target}.setChecked(!!${lvalue}));`);
@@ -236,7 +244,7 @@ function genForConfig(node: IRFor, ctx: Ctx): string {
   const keyFn = genKeyFn(node, ctx);
 
   return (
-    `{ ctx: _ctx, source: ${source}, aliases: ${aliases}, ` + `factory: ${rowFactory}, key: ${keyFn} }`
+    `{ ctx: ${ctx.context}, source: ${source}, aliases: ${aliases}, ` + `factory: ${rowFactory}, key: ${keyFn} }`
   );
 }
 

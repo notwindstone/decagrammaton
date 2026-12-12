@@ -68,10 +68,10 @@ test("quoted kebab-case prop destructuring stays reactive in setup and template"
 
 async function checkPropsInvalidation(transitive: boolean) {
   const dir = mkdtempSync("/tmp/decagrammaton-");
-  const file = resolve(dir, transitive ? "base.ts" : "props.ts");
+  const file = resolve(dir, transitive ? "base.ts" : "schema.ts");
   const id = resolve(dir, "Card.vue") + "?v=1";
   const source =
-    '<script setup lang="ts">import { Props } from "./props";defineProps<Props>()</script><template/>';
+    '<script setup lang="ts">import { Props } from "./schema";defineProps<Props>()</script><template/>';
   const { transform, handleHotUpdate, watchChange } = malkuth();
   if (
     typeof transform !== "function" ||
@@ -94,12 +94,12 @@ async function checkPropsInvalidation(transitive: boolean) {
   };
   try {
     if (transitive)
-      writeFileSync(resolve(dir, "props.ts"), 'import type { Base } from "./base"; export interface Props extends Base {}');
+      writeFileSync(resolve(dir, "schema.ts"), 'import type { Base } from "./base"; export interface Props extends Base {}');
     const name = transitive ? "Base" : "Props";
     writeFileSync(file, `export interface ${name} { first: number }`);
     const first = await compile() as { code: string };
     expect(first.code).toContain("first:");
-    expect(first.code).not.toContain('from "./props"');
+    expect(first.code).not.toContain('from "./schema"');
     expect(watched.has(file)).toBe(true);
     writeFileSync(file, `export interface ${name} { second: boolean }`);
     const affected = await handleHotUpdate.call(
@@ -154,6 +154,8 @@ test("unsupported setup languages, emits, external styles and TS syntax fail dur
     "<script setup lang>const value = 0</script>",
     "<script setup>const emit = true ? defineEmits() : null</script>",
     "<script setup>const call = () => defineEmits()</script>",
+    '<script setup lang="ts">enum E { value = defineEmits() }</script>',
+    String.raw`<script setup>const call = () => define\u0045mits()</script>`,
     '<style src="./x.css"/>',
     ...["tsx", "jsx", "coffee"].map(
       (lang) => `<script setup lang="${lang}">const n = 1</script>`,
@@ -810,4 +812,248 @@ test("template-only imports survive in loop sources, keys, handlers, models and 
   expect(model.text).toBe("changed");
   app.querySelector("button")!.click();
   expect(calls).toEqual(["inner"]);
+});
+
+test("both generated TS helpers stay distinct from template and options bindings", () => {
+  const Card = component(`<script setup lang="ts">
+    import { options as _defineComponent, defaults as _mergeDefaults } from "fixture";
+    defineOptions(_defineComponent())
+    withDefaults(defineProps<{ title?: string }>(), _mergeDefaults)
+    </script><template>{{title}}:{{_defineComponent().name}}:{{_mergeDefaults.title}}</template>`,
+    { options: () => ({ name: "authored" }), defaults: { title: "default" } },
+  );
+  const { gui, app } = freshApp();
+  runtime.createApp(Card).mount(gui);
+  expect(app.textContent).toBe("default:authored:default");
+});
+
+test("a prop does not declare a setup function named defineEmits", () => {
+  expect(() => compileSFC('<script setup>defineProps(["defineEmits"]); defineEmits()</script>'))
+    .toThrow(/defineEmits is unsupported/);
+});
+
+test("named function expressions and hoisted locals can call their own defineEmits", () => {
+  const Card = component(`<script setup>
+    const recur = function defineEmits(n) { return n ? defineEmits(n-1) : "done" }
+    function run() {
+      if (true) { var defineEmits = () => recur(1) }
+      return defineEmits()
+    }
+    </script><template>{{run()}}</template>`);
+  const { gui, app } = freshApp();
+  runtime.createApp(Card).mount(gui);
+  expect(app.textContent).toBe("done");
+});
+
+test("authored helper-shaped calls inside defineOptions are left intact", () => {
+  const Card = component(`<script setup>
+    import { defaults as _mergeDefaults } from "fixture";
+    defineOptions({ nested: {
+  props: /*@__PURE__*/_mergeDefaults()
+    } })
+    const { title = "ok" } = defineProps(["title"])
+    </script><template>{{title}}</template>`, { defaults: () => "authored" });
+  expect(Card).toMatchObject({ nested: { props: "authored" } });
+});
+
+test("a hoisted function local does not bind defineEmits in another function", () => {
+  expect(() => compileSFC(`<script setup>
+    function local() { if (true) { var defineEmits = () => 1 } return defineEmits() }
+    function other() { return defineEmits() }
+    </script>`)).toThrow(/defineEmits is unsupported/);
+});
+
+test.each(["await value", "x <!--", "#! note\nvalue", "x\n--> note", "x #! note"])("invalid module expression %s is rejected", expression => {
+  expect(() => compileSFC(`<template>{{ ${expression} }}</template>`)).toThrow(DecaCompileError);
+});
+
+test("async arrows retain valid await expressions in module mode", () => {
+  const code = compileSFC("<template>{{ rows.map(async x => await read(x)) }}</template>");
+  parse(code, { ecmaVersion: "latest", sourceType: "module" });
+  expect(code).toContain("async x => await _ctx.read(x)");
+});
+
+test("do-while body and test references are spliced in source order", () => {
+  const code = compileSFC("<template>{{ class { static { do { tick() } while (running) } } }}</template>");
+  parse(code, { ecmaVersion: "latest", sourceType: "module" });
+  expect(code).toContain("do { _ctx.tick() } while (_ctx.running)");
+});
+
+test.each([
+  "for (const Row of rows) { use(Row) }",
+  "try { throw 1 } catch (Row) { use(Row) }",
+  "{ const Row = 1; use(Row) }",
+  "visit(1); function visit(Row) { use(Row) }",
+])("class static block locals shadow type imports in %s", body => {
+  const code = compileSFC(`<script setup lang="ts">
+    import { Row } from "./types"
+    const rows: Row[] = []
+    </script><template>{{ class { static { ${body} } } }}</template>`);
+  expect(code).not.toContain("./types");
+  expect(code).toContain("_ctx.use(Row)");
+  expect(code).not.toContain("_ctx.visit");
+});
+
+test("block locals do not hide later free references in a class", () => {
+  const { app } = mountTemplate(
+    "{{ (class { static { { const Row = 1; use(Row) } this.value = Row } }).value }}",
+    { Row: 42, use: (row: number) => expect(row).toBe(1) },
+  );
+  expect(app.textContent).toBe("42");
+});
+
+test("hyphenated component names use setup bindings alongside namespace components", () => {
+  const source = `<script setup lang="ts">
+    import { AppSwitch, My3d, AppDefault, Foo3D, Icons } from "./components"
+    </script><template><App-switch/><My-3d/><App-default/><Foo-3D/><Icons.Check/></template>`;
+  const child = (label: string) => ({ setup: () => ({ label }), render: compileRender("{{label}}") });
+  const Card = component(source, {
+    AppSwitch: child("a"), My3d: child("b"), AppDefault: child("c"), Foo3D: child("d"),
+    Icons: { Check: child("e") },
+  });
+  const { gui, app } = freshApp();
+  runtime.createApp(Card).mount(gui);
+  expect(app.textContent).toBe("abcde");
+});
+
+test.each([
+  ...["p", "Card", "slot"].map(tag => `<template><${tag} v-for:[a+]="item in items"/></template>`),
+  '<template :key="a +"><div/></template>',
+  '<script setup :bad="a +">const x = 1</script><template/>',
+  '<style :bad="a +"></style><template/>',
+  '<custom :[a+]="x"/><template/>',
+  '<template v-slot="a + b"/>',
+  '<script setup #default>const x = 1</script><template/>',
+  '<style v-slot="props"></style><template/>',
+  '<custom #default="props"/><template/>',
+  '<template><p v-for="x in rows" v-for:[arg]="a+b in rows"/></template>',
+  '{{ a + }}<template/>',
+])("discarded expressions still fail validation in %s", source => {
+  expect(() => compileSFC(source)).toThrow(DecaCompileError);
+});
+
+test.each([
+  ["{{ rows.map(_ctx => getId(_ctx)) // note }}", "10,20"],
+  ['<p v-for="_ctx in rows" :key="getId(_ctx)">{{ _ctx }}</p>', "12"],
+])("a local _ctx preserves setup access in %s", (template, expected) => {
+  const seen = new Set<number>();
+  const Card = component(`<script setup>
+    import { record } from "./fixture"
+    const rows = [1, 2]
+    const getId = value => { record(value); return value * 10 }
+    </script><template>${template}</template>`, { record: (value: number) => seen.add(value) });
+  const { gui, app } = freshApp();
+  runtime.createApp(Card).mount(gui);
+  expect(app.textContent).toBe(expected);
+  expect(seen).toEqual(new Set([1, 2]));
+});
+
+test("a handler parameter named _ctx receives the event and keeps setup access", () => {
+  const seen: Event[] = [];
+  const Card = component(`<script setup>
+    import { record } from "./fixture"
+    const getId = event => record(event)
+    </script><template><button @click="_ctx => getId(_ctx)"/></template>`,
+    { record: (event: Event) => seen.push(event) });
+  const { gui, app } = freshApp();
+  runtime.createApp(Card).mount(gui);
+  app.querySelector("button")!.click();
+  expect(seen.map(event => event.type)).toEqual(["click"]);
+});
+
+test("context allocation skips every colliding local and otherwise keeps _ctx", () => {
+  expect(compileSFC("<template>{{ _ctx }}</template>")).toContain("function render(_ctx,");
+  const { app } = mountTemplate("{{ [1].map(_ctx => [2].map(_ctx_ => add(_ctx, _ctx_))) }}", {
+    add: (a: number, b: number) => a + b,
+  });
+  expect(app.textContent).toBe("3");
+});
+
+test.each(["", "static value = defineEmits()"])("a TS class decorator runs with class body %s", body => {
+  const Card = component(`<script setup lang="ts">
+    let called = false
+    function mark() { called = true }
+    const defineEmits = () => 42
+    @mark class Example { ${body} }
+    </script><template>{{ called }}:{{ Example.value }}</template>`);
+  const { gui, app } = freshApp();
+  runtime.createApp(Card).mount(gui);
+  expect(app.textContent).toBe(body ? "true:42" : "true:");
+});
+
+test("TypeScript parameter properties and merged namespaces bind defineEmits in emitted JS", () => {
+  const Card = component(`<script setup lang="ts">
+    let called = false
+    class Button {
+      constructor(public defineEmits: () => void) { defineEmits() }
+    }
+    new Button(() => { called = true })
+    namespace Util { export function defineEmits() { return 1 } }
+    namespace Util { export const result = defineEmits() }
+    const result = Util.result
+    </script><template>{{ called }}:{{ result }}</template>`);
+  const { gui, app } = freshApp();
+  runtime.createApp(Card).mount(gui);
+  expect(app.textContent).toBe("true:1");
+});
+
+test.each(["js", "ts"])("a top-level %s function named defineEmits keeps its return value", lang => {
+  const Card = component(`<script setup lang="${lang}">
+    const defineEmits = () => 42; const answer = defineEmits()
+    </script><template>{{ answer }}</template>`);
+  const { gui, app } = freshApp();
+  runtime.createApp(Card).mount(gui);
+  expect(app.textContent).toBe("42");
+});
+
+test.each(["js", "ts"])("a standalone Vue defineEmits import fails in %s setup", lang => {
+  expect(() => compileSFC(`<script setup lang="${lang}">import { defineEmits } from "vue"</script>
+    <template>{{ defineEmits() }}</template>`)).toThrow(DecaCompileError);
+});
+
+test("type-only Vue imports do not introduce runtime macros", () => {
+  const code = compileSFC(`<script setup lang="ts">import type { defineEmits } from "vue"</script>`);
+  expect(code).not.toContain("defineEmits");
+});
+
+test.each([
+  "declare function defineEmits(): void",
+  "declare const a: number, defineEmits: () => number",
+  "declare let defineEmits: () => void",
+  "declare var defineEmits: () => void",
+])("ambient value survives type erasure in %s", declaration => {
+  const code = compileSFC(`<script setup lang="ts">
+    ${declaration}
+    function run() { defineEmits() }
+    </script>`);
+  expect(code).toContain("defineEmits()");
+});
+
+test("a type alias cannot bind a defineEmits call", () => {
+  expect(() => compileSFC(`<script setup lang="ts">
+    type defineEmits = () => number
+    const result = defineEmits()
+    </script>`)).toThrow(DecaCompileError);
+});
+
+test.each([
+  'import { defineEmits } from "vue"; const emit = defineEmits(["ready"]); emit("ready")',
+  'function run() { defineEmits?.() }',
+  'function run(defineEmits = () => 0) { return defineEmits() } defineEmits?.()',
+  String.raw`function run() { define\u0045mits?.() }`,
+  'function run(x = defineEmits()) { var defineEmits = () => 1 }',
+])("unsupported or unbound emit calls fail in %s", source => {
+  expect(() => compileSFC(`<script setup>${source}</script>`)).toThrow(DecaCompileError);
+});
+
+test("setup-level var hoisting preserves both statement and initializer calls", () => {
+  const Card = component(`<script setup>
+    let calls = 0
+    if (true) { var defineEmits = () => ++calls }
+    defineEmits()
+    const result = defineEmits()
+    </script><template>{{ result }}</template>`);
+  const { gui, app } = freshApp();
+  runtime.createApp(Card).mount(gui);
+  expect(app.textContent).toBe("2");
 });

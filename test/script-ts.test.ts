@@ -2,6 +2,7 @@ import "./support.ts";
 import { describe, test, expect } from "bun:test";
 import { compileSFC, freshApp } from "./support.ts";
 import { transpileScript, compileSetup } from "../src/compiler/script.ts";
+import { compile } from "../src/compiler/compile.ts";
 import { parseSFC } from "../src/compiler/parse.ts";
 import * as runtime from "../src/runtime/index.ts";
 import { createApp } from "../src/runtime/component.ts";
@@ -161,4 +162,80 @@ const x: ComponentModule | null = null;
 </script>`);
   expect(code).not.toContain("ComponentModule");
   expect(code).toContain("const x = null");
+});
+
+test("plain JS setup leaves TypeScript unloaded until the first TS component", () => {
+  const child = Bun.spawnSync([process.execPath, "-e", `
+    import { compile } from "./src/compiler/compile.ts";
+    import { DecaCompileError } from "./src/compiler/errors.ts";
+    import { throws } from "node:assert/strict";
+    const path = require.resolve("typescript");
+    throws(() => compile('<script setup>import { defineEmits } from "vue"</script>', "Vue.vue", "test"), DecaCompileError);
+    compile('<template>{{ class { static { for (const Row of rows) use(Row) } } }}</template>', "Class.vue", "test");
+    for (const lang of ["js", "ts"]) {
+      compile('<script setup lang="' + lang + '">const x = 1</script><template>{{ x }}</template>', "Test.vue", "test");
+      compile('<script setup>function run(defineEmits) { defineEmits() }</script>', "Local.vue", "test");
+      console.log(Boolean(require.cache[path]));
+    }
+  `], { cwd: import.meta.dir + "/.." });
+  expect(child.stderr.toString()).toBe("");
+  expect(child.exitCode).toBe(0);
+  expect(child.stdout.toString().trim().split("\n")).toEqual(["false", "true"]);
+});
+
+test.each(["// note", "/* note */"])("trailing %s stops at the interpolation boundary", comment => {
+  const script = '<script setup lang="ts">import { x } from "./values"</script>';
+  expect(compileSFC(script + `<template>{{ x ${comment} }}</template>`))
+    .toBe(compileSFC(script + "<template>{{ x }}</template>"));
+});
+
+test.each(["a +", "a; b", "a /* comment */ b"])("unused :key still validates %s", expression => {
+  expect(() => compileSFC(`<template><p :key="${expression}"/></template>`)).toThrow(/expression/i);
+});
+
+test("a template-only import can shadow a global", () => {
+  const code = compileSFC(`<script setup lang="ts">import { JSON } from "./json"</script>
+    <template>{{ JSON.stringify(value) }}</template>`);
+  expect(code).toContain('import { JSON } from "./json"');
+  expect(code).toContain("_ctx.JSON.stringify(_ctx.value)");
+});
+
+test("v-for shadows type imports in models without hiding the outer model", () => {
+  const script = `<script setup lang="ts">
+    import { Row } from "./types";
+    import { form } from "./values";
+    const rows: Row[] = [];
+    </script>`;
+  const template = `<div v-for="Row in rows">
+    <input v-model="Row"/><input v-model="Row.text"/><input v-model="form.text"/>
+    </div>`;
+  const code = compileSFC(script + `<template>${template}</template>`);
+  expect(compileSFC(script + `<template lang="html">${template}</template>`)).toBe(code);
+  expect(code).toContain("_ctx.Row = ");
+  expect(code).not.toContain("./types");
+  expect(code).toContain('import { form } from "./values"');
+  expect(code).toContain("_ctx.Row.text = ");
+  expect(code).toContain("_ctx.form.text = ");
+});
+
+test.each([
+  ["x <!--ready.value", "x, ready", "_ctx.x <!--_ctx.ready.value"],
+  ["price<!--discount", "price, discount", "_ctx.price<!--_ctx.discount"],
+])("module comparison %s retains both operands", (expression, names, expected) => {
+  const code = compileSFC(`<script setup lang="ts">import { ${names} } from "./values"</script>
+    <template>{{ ${expression} }}</template>`);
+  expect(code).toContain(`import { ${names} } from "./values"`);
+  expect(code).toContain(expected);
+});
+
+test("package props resolve through TypeScript and register the declaration dependency", () => {
+  const deps: string[] = [];
+  const code = compile(`<script setup lang="ts">
+    import type { Position as External } from "@vue/compiler-core"
+    defineProps<External>()
+    </script><template/>`, "Test.vue", "test", path => deps.push(path));
+  for (const key of ["offset", "line", "column"])
+    expect(code).toContain(key + ": { type: Number, required: true }");
+  expect(code).not.toContain("@vue/compiler-core");
+  expect(deps).toContain(require.resolve("@vue/compiler-core/dist/compiler-core.d.ts"));
 });
