@@ -2,7 +2,7 @@
 
 ## `signal`
 
-`signal` creates a reactive state container. Decagrammaton's reactivity is a thin re-export of [@sigrea/core](https://github.com/sigrea/core), so a signal exposes a `.value` property for reading and writing.
+`signal` creates a reactive state container. Use its `.value` property to read and write it.
 
 ```ts
 import { signal } from "decagrammaton";
@@ -83,6 +83,8 @@ tree.name = "Renamed";
 ```
 
 This is the shape used by the tree-view example: a `deepSignal` model passed down as a prop, mutated in place by child components.
+
+`deepSignal` and `readonly` proxy plain objects, arrays, `Map`, `Set`, `WeakMap`, and `WeakSet`. Other built-ins and class instances pass through unchanged. Their internal mutations are neither tracked nor blocked by a readonly view.
 
 Related variants are also re-exported: `shallowDeepSignal`, `readonlyDeepSignal`, `readonlyShallowDeepSignal`, plus the helpers `isSignal`, `isDeepSignal`, `toValue`, `toRawDeepSignal`, and `markRaw`.
 
